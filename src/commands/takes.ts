@@ -7,6 +7,7 @@
  *   takes add <slug> ...flags              — append a take (markdown + DB)
  *   takes update <slug> --row N ...flags   — update mutable fields
  *   takes supersede <slug> --row N ...     — strikethrough old + append new
+ *   takes mark-debate <slug> --row N ...   — mark an intentional disagreement
  *   takes resolve <slug> --row N --outcome true|false [--value N --unit u]
  *
  * Markdown is canonical. Every mutate command:
@@ -302,6 +303,63 @@ async function cmdSupersede(engine: BrainEngine, args: string[]): Promise<void> 
   });
 }
 
+async function cmdMarkDebate(engine: BrainEngine, args: string[]): Promise<void> {
+  const slug = args[0];
+  const rowNumStr = flagValue(args, '--row');
+  if (!slug || !rowNumStr) {
+    console.error('Usage: gbrain takes mark-debate <slug> --row N [--reason "..."] [--by <slug>]');
+    process.exit(1);
+  }
+  const rowNum = parseInt(rowNumStr, 10);
+  if (!Number.isFinite(rowNum) || rowNum <= 0) {
+    console.error(`Invalid --row "${rowNumStr}". Expected a positive integer.`);
+    process.exit(1);
+  }
+  const reason = flagValue(args, '--reason') ?? flagValue(args, '--evidence') ?? 'intentional disagreement';
+  const resolvedBy = flagValue(args, '--by') ?? 'gbrain';
+  const dirArg = flagValue(args, '--dir');
+
+  const pageId = await getPageId(engine, slug);
+  await engine.resolveTake(pageId, rowNum, {
+    quality: 'unresolvable',
+    source: `debate: ${reason}`,
+    resolvedBy,
+  });
+
+  const brainDir = await resolveBrainDir(engine, dirArg ?? null);
+  await withPageLock(slug, async () => {
+    const path = pageFilePath(brainDir, slug);
+    const body = readBodyOrEmpty(path);
+    if (!body) {
+      console.warn(`[takes mark-debate] markdown file not found at ${path}; DB updated but on-disk page absent.`);
+      return;
+    }
+    const { parseTakesFence, renderTakesFence, TAKES_FENCE_BEGIN, TAKES_FENCE_END } = await import('../core/takes-fence.ts');
+    const parsed = parseTakesFence(body);
+    const target = parsed.takes.find(t => t.rowNum === rowNum);
+    if (!target) {
+      console.warn(`[takes mark-debate] DB updated but row #${rowNum} not in markdown fence; run 'gbrain extract takes --slugs ${slug}' to reconcile.`);
+      return;
+    }
+    const updated = {
+      ...target,
+      resolvedAt: new Date().toISOString().slice(0, 10),
+      resolvedQuality: 'unresolvable' as const,
+      resolvedOutcome: undefined,
+      resolvedEvidence: `debate: ${reason}`,
+      resolvedBy,
+    };
+    const allRows = parsed.takes.map(t => t.rowNum === rowNum ? updated : t);
+    const newFence = renderTakesFence(allRows);
+    const beginIdx = body.indexOf(TAKES_FENCE_BEGIN);
+    const endIdx = body.indexOf(TAKES_FENCE_END, beginIdx + TAKES_FENCE_BEGIN.length);
+    const out = body.slice(0, beginIdx) + newFence + body.slice(endIdx + TAKES_FENCE_END.length);
+    writeBody(path, out);
+  });
+
+  console.log(`Marked take #${rowNum} on ${slug} as debate.`);
+}
+
 async function cmdResolve(engine: BrainEngine, args: string[]): Promise<void> {
   const slug = args[0];
   const rowNumStr = flagValue(args, '--row');
@@ -543,6 +601,8 @@ Subcommands:
                                           Update mutable fields
   takes supersede <slug> --row N --claim "..." [--kind k] [--who h] [--weight 0.5] [--source "..."]
                                           Strikethrough old + append new
+  takes mark-debate <slug> --row N [--reason "..."] [--by <slug>]
+                                          Mark an intentional disagreement without superseding either side
   takes resolve <slug> --row N --quality correct|incorrect|partial
                        [--evidence "..."] [--value N --unit usd|pct|count] [--by <slug>]
                                           Record bet resolution (immutable, v0.30.0)
@@ -567,6 +627,7 @@ Common flags:
     case 'add':         return cmdAdd(engine, rest);
     case 'update':      return cmdUpdate(engine, rest);
     case 'supersede':   return cmdSupersede(engine, rest);
+    case 'mark-debate': return cmdMarkDebate(engine, rest);
     case 'resolve':     return cmdResolve(engine, rest);
     case 'scorecard':   return cmdScorecard(engine, rest);
     case 'calibration': return cmdCalibration(engine, rest);
